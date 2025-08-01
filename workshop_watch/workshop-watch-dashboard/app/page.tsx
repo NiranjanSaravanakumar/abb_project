@@ -20,16 +20,9 @@ import { Textarea } from "@/components/ui/textarea"
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts"
 import { RefreshCw, Download, AlertTriangle, User, LogOut, ChevronDown, ChevronUp, Plus } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { apiService, type LatestReadings, type HistoricalDataPoint, type Alert, type MaintenanceNote } from "@/lib/api"
 
 // Types
-interface SensorReading {
-  timestamp: string
-  temperature: number
-  vibration: number
-  current: number
-  machine: string
-}
-
 interface MachineStatus {
   name: string
   temperature: { value: number; status: "OK" | "Warning" | "Critical" }
@@ -41,52 +34,33 @@ interface MachineStatus {
   timeToCritical?: string
 }
 
-interface Alert {
-  id: string
-  timestamp: string
-  machine: string
-  sensorType: string
-  sensorValue: number
-  status: "Warning" | "Critical"
-  alertTriggered: boolean
-  message?: string
+// Helper functions
+
+// Convert UTC to IST (UTC+5:30)
+const convertToIST = (utcString: string): string => {
+  const date = new Date(utcString)
+  return date.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
 }
 
-interface MaintenanceNote {
-  id: string
-  timestamp: string
-  machine: string
-  note: string
-  author: string
-}
-
-// Mock data generation
-const generateMockData = (): SensorReading[] => {
-  const machines = ["3D Printer", "CNC Mill", "Air Compressor"]
-  const data: SensorReading[] = []
-  const now = new Date()
-
-  for (let i = 0; i < 1440; i++) {
-    // 24 hours of data
-    const timestamp = new Date(now.getTime() - i * 60000).toISOString()
-
-    machines.forEach((machine) => {
-      // Generate realistic sensor data with some variation
-      const baseTemp = machine === "3D Printer" ? 65 : machine === "CNC Mill" ? 45 : 35
-      const baseVib = machine === "3D Printer" ? 2.5 : machine === "CNC Mill" ? 8.0 : 1.2
-      const baseCurrent = machine === "3D Printer" ? 12 : machine === "CNC Mill" ? 25 : 8
-
-      data.push({
-        timestamp,
-        machine,
-        temperature: baseTemp + (Math.random() - 0.5) * 20,
-        vibration: baseVib + (Math.random() - 0.5) * 5,
-        current: baseCurrent + (Math.random() - 0.5) * 10,
-      })
-    })
-  }
-
-  return data.reverse()
+// Convert UTC to IST for time only
+const convertToISTTime = (utcString: string): string => {
+  const date = new Date(utcString)
+  return date.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
 }
 
 const getSensorStatus = (
@@ -114,11 +88,12 @@ const calculateHealthScore = (temp: number, vib: number, current: number): numbe
 }
 
 export default function WorkshopWatchDashboard() {
-  const [sensorData, setSensorData] = useState<SensorReading[]>([])
+  const [latestReadings, setLatestReadings] = useState<LatestReadings[]>([])
+  const [historicalData, setHistoricalData] = useState<HistoricalDataPoint[]>([])
   const [machineStatuses, setMachineStatuses] = useState<MachineStatus[]>([])
   const [alerts, setAlerts] = useState<Alert[]>([])
   const [maintenanceNotes, setMaintenanceNotes] = useState<MaintenanceNote[]>([])
-  const [selectedMachine, setSelectedMachine] = useState<string>("3D Printer")
+  const [selectedMachine, setSelectedMachine] = useState<string>("3d_printer")
   const [selectedTimeRange, setSelectedTimeRange] = useState<string>("1h")
   const [selectedSensor, setSelectedSensor] = useState<string>("temperature")
   const [isAuthenticated, setIsAuthenticated] = useState(false)
@@ -126,129 +101,94 @@ export default function WorkshopWatchDashboard() {
   const [expandedMaintenance, setExpandedMaintenance] = useState<string[]>([])
   const [alertFilter, setAlertFilter] = useState({ machine: "all", sensor: "all", severity: "all" })
   const [newMaintenanceNote, setNewMaintenanceNote] = useState("")
-  const [selectedMaintenanceMachine, setSelectedMaintenanceMachine] = useState("3D Printer")
+  const [selectedMaintenanceMachine, setSelectedMaintenanceMachine] = useState("3d_printer")
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [lastUpdateTime, setLastUpdateTime] = useState<string>('')
+
+  // Fetch data from API
+  const fetchData = async () => {
+    setLoading(true)
+    setError(null)
+    
+    try {
+      // Fetch latest readings
+      const readings = await apiService.getLatestReadings()
+      setLatestReadings(readings)
+      
+      // Fetch alerts
+      const alertsData = await apiService.getAlerts()
+      setAlerts(alertsData)
+      
+      // Fetch maintenance notes
+      const notesData = await apiService.getMaintenanceNotes()
+      setMaintenanceNotes(notesData)
+      
+      // Fetch historical data for selected machine and sensor
+      const historicalData = await apiService.getHistoricalData(
+        selectedMachine,
+        selectedSensor,
+        selectedTimeRange
+      )
+      setHistoricalData(historicalData)
+      
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to fetch data')
+      console.error('Error fetching data:', err)
+    } finally {
+      setLoading(false)
+      setLastUpdateTime(convertToIST(new Date().toISOString()))
+    }
+  }
 
   // Initialize data
   useEffect(() => {
-    const mockData = generateMockData()
-    setSensorData(mockData)
-
-    // Generate initial alerts
-    const initialAlerts: Alert[] = []
-    mockData.slice(-50).forEach((reading, index) => {
-      const tempStatus = getSensorStatus(reading.temperature, "temperature")
-      const vibStatus = getSensorStatus(reading.vibration, "vibration")
-      const currentStatus = getSensorStatus(reading.current, "current")
-
-      if (tempStatus === "Critical") {
-        initialAlerts.push({
-          id: `alert-${index}-temp`,
-          timestamp: reading.timestamp,
-          machine: reading.machine,
-          sensorType: "Temperature",
-          sensorValue: reading.temperature,
-          status: "Critical",
-          alertTriggered: true,
-          message: "Temperature exceeded critical threshold",
-        })
-      }
-
-      if (vibStatus === "Critical") {
-        initialAlerts.push({
-          id: `alert-${index}-vib`,
-          timestamp: reading.timestamp,
-          machine: reading.machine,
-          sensorType: "Vibration",
-          sensorValue: reading.vibration,
-          status: "Critical",
-          alertTriggered: true,
-          message: "Vibration levels critically high - check for mechanical issues",
-        })
-      }
-
-      if (currentStatus === "Critical") {
-        initialAlerts.push({
-          id: `alert-${index}-current`,
-          timestamp: reading.timestamp,
-          machine: reading.machine,
-          sensorType: "Current",
-          sensorValue: reading.current,
-          status: "Critical",
-          alertTriggered: true,
-          message: "Current draw exceeds safe operating limits",
-        })
-      }
-    })
-
-    setAlerts(initialAlerts)
-
-    // Generate maintenance notes
-    setMaintenanceNotes([
-      {
-        id: "1",
-        timestamp: new Date(Date.now() - 86400000).toISOString(),
-        machine: "3D Printer",
-        note: "Cleaned nozzle and replaced filament",
-        author: "Tech-01",
-      },
-      {
-        id: "2",
-        timestamp: new Date(Date.now() - 172800000).toISOString(),
-        machine: "CNC Mill",
-        note: "Lubricated spindle bearings",
-        author: "Tech-02",
-      },
-      {
-        id: "3",
-        timestamp: new Date(Date.now() - 259200000).toISOString(),
-        machine: "Air Compressor",
-        note: "Replaced air filter",
-        author: "Tech-01",
-      },
-    ])
+    fetchData()
   }, [])
 
-  // Update machine statuses
+  // Fetch historical data when selection changes
   useEffect(() => {
-    if (sensorData.length === 0) return
+    if (selectedMachine && selectedSensor) {
+      apiService.getHistoricalData(selectedMachine, selectedSensor, selectedTimeRange)
+        .then(setHistoricalData)
+        .catch(err => {
+          console.error('Error fetching historical data:', err)
+          setError('Failed to fetch historical data')
+        })
+    }
+  }, [selectedMachine, selectedSensor, selectedTimeRange])
 
-    const machines = ["3D Printer", "CNC Mill", "Air Compressor"]
-    const statuses: MachineStatus[] = machines.map((machine) => {
-      const latestReading = sensorData
-        .filter((d) => d.machine === machine)
-        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0]
+  // Update machine statuses from API data
+  useEffect(() => {
+    if (latestReadings.length === 0) return
 
-      if (!latestReading) {
-        return {
-          name: machine,
-          temperature: { value: 0, status: "OK" },
-          vibration: { value: 0, status: "OK" },
-          current: { value: 0, status: "OK" },
-          healthScore: 0,
-          lastUpdated: "",
-          isOnline: false,
-        }
-      }
+    const statuses: MachineStatus[] = latestReadings.map((reading) => {
+      const machineName = reading.machine_id.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())
+      
+      const tempData = reading.sensors.temperature
+      const vibData = reading.sensors.vibration
+      const currentData = reading.sensors.current
 
-      const tempStatus = getSensorStatus(latestReading.temperature, "temperature")
-      const vibStatus = getSensorStatus(latestReading.vibration, "vibration")
-      const currentStatus = getSensorStatus(latestReading.current, "current")
+      const tempValue = tempData?.sensor_value || 0
+      const vibValue = vibData?.sensor_value || 0
+      const currentValue = currentData?.sensor_value || 0
 
-      const healthScore = calculateHealthScore(
-        latestReading.temperature,
-        latestReading.vibration,
-        latestReading.current,
-      )
+      const tempStatus = getSensorStatus(tempValue, "temperature")
+      const vibStatus = getSensorStatus(vibValue, "vibration")
+      const currentStatus = getSensorStatus(currentValue, "current")
 
-      const isOnline = new Date().getTime() - new Date(latestReading.timestamp).getTime() < 300000 // 5 minutes
+      const healthScore = calculateHealthScore(tempValue, vibValue, currentValue)
+
+      const lastUpdated = tempData?.timestamp || vibData?.timestamp || currentData?.timestamp || ""
+      const isOnline = lastUpdated ? (new Date().getTime() - new Date(lastUpdated).getTime() < 300000) : false
 
       return {
-        name: machine,
-        temperature: { value: latestReading.temperature, status: tempStatus },
-        vibration: { value: latestReading.vibration, status: vibStatus },
-        current: { value: latestReading.current, status: currentStatus },
+        name: machineName,
+        temperature: { value: tempValue, status: tempStatus },
+        vibration: { value: vibValue, status: vibStatus },
+        current: { value: currentValue, status: currentStatus },
         healthScore,
-        lastUpdated: latestReading.timestamp,
+        lastUpdated,
         isOnline,
         timeToCritical:
           tempStatus === "Warning" || vibStatus === "Warning" || currentStatus === "Warning"
@@ -258,28 +198,13 @@ export default function WorkshopWatchDashboard() {
     })
 
     setMachineStatuses(statuses)
-  }, [sensorData])
+  }, [latestReadings])
 
-  // Simulate real-time updates
+  // Auto-refresh data every 10 seconds for more real-time updates
   useEffect(() => {
     const interval = setInterval(() => {
-      const machines = ["3D Printer", "CNC Mill", "Air Compressor"]
-      const newReadings: SensorReading[] = machines.map((machine) => {
-        const baseTemp = machine === "3D Printer" ? 65 : machine === "CNC Mill" ? 45 : 35
-        const baseVib = machine === "3D Printer" ? 2.5 : machine === "CNC Mill" ? 8.0 : 1.2
-        const baseCurrent = machine === "3D Printer" ? 12 : machine === "CNC Mill" ? 25 : 8
-
-        return {
-          timestamp: new Date().toISOString(),
-          machine,
-          temperature: baseTemp + (Math.random() - 0.5) * 20,
-          vibration: baseVib + (Math.random() - 0.5) * 5,
-          current: baseCurrent + (Math.random() - 0.5) * 10,
-        }
-      })
-
-      setSensorData((prev) => [...prev.slice(-1439), ...newReadings])
-    }, 60000) // Update every minute
+      fetchData()
+    }, 10000) // Update every 10 seconds
 
     return () => clearInterval(interval)
   }, [])
@@ -314,29 +239,18 @@ export default function WorkshopWatchDashboard() {
   }
 
   const getChartData = () => {
-    const timeRanges = {
-      "1h": 60,
-      "6h": 360,
-      "24h": 1440,
-    }
-
-    const minutes = timeRanges[selectedTimeRange as keyof typeof timeRanges]
-    const filteredData = sensorData
-      .filter((d) => d.machine === selectedMachine)
-      .slice(-minutes)
-      .map((d) => ({
-        timestamp: new Date(d.timestamp).toLocaleTimeString(),
-        value: d[selectedSensor as keyof SensorReading] as number,
-        status: getSensorStatus(d[selectedSensor as keyof SensorReading] as number, selectedSensor as any),
+    return historicalData.map((point) => ({
+      timestamp: convertToISTTime(point.timestamp),
+      value: point.value,
+      status: getSensorStatus(point.value, selectedSensor as any),
       }))
-
-    return filteredData
   }
 
   const filteredAlerts = alerts.filter((alert) => {
-    if (alertFilter.machine !== "all" && alert.machine !== alertFilter.machine) return false
-    if (alertFilter.sensor !== "all" && alert.sensorType.toLowerCase() !== alertFilter.sensor) return false
-    if (alertFilter.severity !== "all" && alert.status !== alertFilter.severity) return false
+    const machineName = alert.machine_id.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())
+    if (alertFilter.machine !== "all" && machineName !== alertFilter.machine) return false
+    if (alertFilter.sensor !== "all" && alert.sensor_type.toLowerCase() !== alertFilter.sensor) return false
+    if (alertFilter.severity !== "all" && (alert.alert_triggered ? "Critical" : "Warning") !== alertFilter.severity) return false
     return true
   })
 
@@ -350,42 +264,37 @@ export default function WorkshopWatchDashboard() {
   }
 
   const handleRefresh = () => {
-    // Simulate data refresh
-    const mockData = generateMockData()
-    setSensorData(mockData)
+    fetchData()
   }
 
-  const handleExportReport = () => {
-    // Simulate PDF export
-    const reportData = {
-      timestamp: new Date().toISOString(),
-      machines: machineStatuses,
-      alerts: alerts.slice(-20),
-      maintenanceNotes: maintenanceNotes.slice(-10),
+  const handleExportReport = async () => {
+    try {
+      const result = await apiService.exportPdf()
+      alert(result.message)
+    } catch (err) {
+      console.error('Error exporting report:', err)
+      alert('Failed to export report')
     }
-
-    const blob = new Blob([JSON.stringify(reportData, null, 2)], { type: "application/json" })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement("a")
-    a.href = url
-    a.download = `workshop-watch-report-${new Date().toISOString().split("T")[0]}.json`
-    a.click()
-    URL.revokeObjectURL(url)
   }
 
-  const addMaintenanceNote = () => {
+  const addMaintenanceNote = async () => {
     if (!newMaintenanceNote.trim()) return
 
-    const note: MaintenanceNote = {
-      id: Date.now().toString(),
-      timestamp: new Date().toISOString(),
-      machine: selectedMaintenanceMachine,
+    try {
+      await apiService.addMaintenanceNote({
+        timestamp: new Date().toISOString(), // Keep UTC for API, convert display only
+        machine_id: selectedMaintenanceMachine,
       note: newMaintenanceNote,
-      author: userRole === "Admin" ? "Admin-User" : "Staff-User",
-    }
-
-    setMaintenanceNotes((prev) => [note, ...prev])
+      })
+      
+      // Refresh maintenance notes
+      const notesData = await apiService.getMaintenanceNotes()
+      setMaintenanceNotes(notesData)
     setNewMaintenanceNote("")
+    } catch (err) {
+      console.error('Error adding maintenance note:', err)
+      alert('Failed to add maintenance note')
+    }
   }
 
   if (!isAuthenticated) {
@@ -411,6 +320,37 @@ export default function WorkshopWatchDashboard() {
     )
   }
 
+  if (loading && latestReadings.length === 0) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-32 w-32 border-b-2 border-blue-600 mx-auto"></div>
+          <p className="mt-4 text-gray-600">Loading sensor data...</p>
+        </div>
+      </div>
+    )
+  }
+
+  if (error) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
+        <Card className="w-full max-w-md">
+          <CardHeader>
+            <CardTitle className="text-red-600">Connection Error</CardTitle>
+            <CardDescription>Unable to connect to the sensor monitoring system</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <p className="text-sm text-gray-600">{error}</p>
+            <Button onClick={fetchData} className="w-full">
+              <RefreshCw className="w-4 h-4 mr-2" />
+              Retry Connection
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
+
   return (
     <div className="min-h-screen bg-gray-50">
       {/* Header */}
@@ -427,11 +367,14 @@ export default function WorkshopWatchDashboard() {
               <Badge variant="outline" className="text-sm">
                 {userRole}
               </Badge>
-              <Button onClick={handleRefresh} variant="outline" size="sm">
-                <RefreshCw className="w-4 h-4 mr-2" />
-                Refresh
+              <div className="text-xs text-gray-500">
+                Last updated: {lastUpdateTime || (latestReadings.length > 0 ? 'Just now' : 'Loading...')}
+              </div>
+              <Button onClick={handleRefresh} variant="outline" size="sm" disabled={loading}>
+                <RefreshCw className={`w-4 h-4 mr-2 ${loading ? 'animate-spin' : ''}`} />
+                {loading ? 'Refreshing...' : 'Refresh'}
               </Button>
-              <Button onClick={handleExportReport} variant="outline" size="sm" disabled={sensorData.length === 0}>
+              <Button onClick={handleExportReport} variant="outline" size="sm" disabled={latestReadings.length === 0}>
                 <Download className="w-4 h-4 mr-2" />
                 Export Report (PDF)
               </Button>
@@ -526,7 +469,12 @@ export default function WorkshopWatchDashboard() {
 
                     {/* Last Updated */}
                     <p className="text-xs text-gray-500">
-                      Last updated: {new Date(machine.lastUpdated).toLocaleString()}
+                      Last updated: {convertToIST(machine.lastUpdated)}
+                      {machine.isOnline ? (
+                        <span className="ml-2 text-green-600">● Online</span>
+                      ) : (
+                        <span className="ml-2 text-red-600">● Offline</span>
+                      )}
                     </p>
 
                     {/* Maintenance Log */}
@@ -555,13 +503,13 @@ export default function WorkshopWatchDashboard() {
                       {expandedMaintenance.includes(machine.name) && (
                         <div className="mt-2 space-y-2">
                           {maintenanceNotes
-                            .filter((note) => note.machine === machine.name)
+                            .filter((note) => note.machine_id.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) === machine.name)
                             .slice(0, 5)
-                            .map((note) => (
-                              <div key={note.id} className="text-xs bg-gray-50 p-2 rounded">
-                                <p className="font-medium">{note.note}</p>
+                            .map((note, index) => (
+                              <div key={`${note.timestamp}-${note.machine_id}-${index}`} className="text-xs bg-gray-50 p-2 rounded">
+                                <p className="font-medium">{note.maintenance_note}</p>
                                 <p className="text-gray-500">
-                                  {new Date(note.timestamp).toLocaleDateString()} - {note.author}
+                                  {convertToIST(note.timestamp)} - System
                                 </p>
                               </div>
                             ))}
@@ -582,14 +530,14 @@ export default function WorkshopWatchDashboard() {
                                 <div className="space-y-4">
                                   <div>
                                     <Label htmlFor="machine">Machine</Label>
-                                    <Select value={machine.name} onValueChange={setSelectedMaintenanceMachine}>
+                                    <Select value={selectedMaintenanceMachine} onValueChange={setSelectedMaintenanceMachine}>
                                       <SelectTrigger>
                                         <SelectValue />
                                       </SelectTrigger>
                                       <SelectContent>
-                                        <SelectItem value="3D Printer">3D Printer</SelectItem>
-                                        <SelectItem value="CNC Mill">CNC Mill</SelectItem>
-                                        <SelectItem value="Air Compressor">Air Compressor</SelectItem>
+                                        <SelectItem value="3d_printer">3D Printer</SelectItem>
+                                        <SelectItem value="cnc_mill">CNC Mill</SelectItem>
+                                        <SelectItem value="air_compressor">Air Compressor</SelectItem>
                                       </SelectContent>
                                     </Select>
                                   </div>
@@ -621,7 +569,12 @@ export default function WorkshopWatchDashboard() {
 
         {/* Historical Trend Charts Section */}
         <section>
-          <h2 className="text-xl font-semibold text-gray-900 mb-6">Historical Trend Charts</h2>
+          <div className="flex justify-between items-center mb-6">
+            <h2 className="text-xl font-semibold text-gray-900">Historical Trend Charts</h2>
+            <div className="text-xs text-gray-500">
+              Auto-refresh every 10 seconds
+            </div>
+          </div>
           <Card>
             <CardHeader>
               <div className="flex flex-col sm:flex-row gap-4">
@@ -632,9 +585,9 @@ export default function WorkshopWatchDashboard() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="3D Printer">3D Printer</SelectItem>
-                      <SelectItem value="CNC Mill">CNC Mill</SelectItem>
-                      <SelectItem value="Air Compressor">Air Compressor</SelectItem>
+                      <SelectItem value="3d_printer">3D Printer</SelectItem>
+                      <SelectItem value="cnc_mill">CNC Mill</SelectItem>
+                      <SelectItem value="air_compressor">Air Compressor</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -686,7 +639,12 @@ export default function WorkshopWatchDashboard() {
 
         {/* Alert & Rule Engine Simulation Panel */}
         <section>
-          <h2 className="text-xl font-semibold text-gray-900 mb-6">Alert & Rule Engine</h2>
+          <div className="flex justify-between items-center mb-6">
+            <h2 className="text-xl font-semibold text-gray-900">Alert & Rule Engine</h2>
+            <div className="text-xs text-gray-500">
+              {alerts.length} alerts found
+            </div>
+          </div>
           <Card>
             <CardHeader>
               <div className="flex flex-col sm:flex-row gap-4">
@@ -757,30 +715,32 @@ export default function WorkshopWatchDashboard() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {filteredAlerts.slice(0, 20).map((alert) => (
-                      <TableRow key={alert.id}>
-                        <TableCell className="text-sm">{new Date(alert.timestamp).toLocaleString()}</TableCell>
-                        <TableCell>{alert.machine}</TableCell>
-                        <TableCell>{alert.sensorType}</TableCell>
+                    {filteredAlerts.slice(0, 20).map((alert, index) => (
+                      <TableRow key={`${alert.timestamp}-${alert.machine_id}-${alert.sensor_type}-${index}`}>
+                        <TableCell className="text-sm">{convertToIST(alert.timestamp)}</TableCell>
+                        <TableCell>{alert.machine_id.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase())}</TableCell>
+                        <TableCell>{alert.sensor_type}</TableCell>
                         <TableCell>
-                          {alert.sensorValue.toFixed(2)}
-                          {alert.sensorType === "Temperature"
+                          {alert.sensor_value.toFixed(2)}
+                          {alert.sensor_type === "temperature"
                             ? "°C"
-                            : alert.sensorType === "Vibration"
+                            : alert.sensor_type === "vibration"
                               ? " mm/s"
                               : " A"}
                         </TableCell>
                         <TableCell>
-                          <Badge variant={alert.status === "Critical" ? "destructive" : "secondary"}>
-                            {alert.status}
+                          <Badge variant={alert.alert_triggered ? "destructive" : "secondary"}>
+                            {alert.alert_triggered ? "Critical" : "Warning"}
                           </Badge>
                         </TableCell>
                         <TableCell>
-                          <Badge variant={alert.alertTriggered ? "destructive" : "secondary"}>
-                            {alert.alertTriggered ? "Yes" : "No"}
+                          <Badge variant={alert.alert_triggered ? "destructive" : "secondary"}>
+                            {alert.alert_triggered ? "Yes" : "No"}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-sm max-w-xs truncate">{alert.message}</TableCell>
+                        <TableCell className="text-sm max-w-xs truncate">
+                          {alert.alert_triggered ? "Alert threshold exceeded" : "Normal operation"}
+                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
